@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Ukulele">
+<meta name="theme-color" content="#151113">
+<title>Ukulele</title>
+<style>
+/* VOICE: just the instrument. IDEA: a ukulele lying on a dark stage. PICTURE: the ukulele, full screen.
+   COLOUR and TYPE: near-black, mahogany, nylon strings; system font. LAYOUT: one canvas, nothing else. */
+html,body{margin:0;height:100%;background:#151113;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+#ukeCv{position:fixed;left:0;top:0;transform-origin:0 0;display:block;touch-action:none}
+</style></head><body><canvas id="ukeCv"></canvas>
+<script>
+
+{
+const $=s=>document.querySelector(s);
+const el=(t,c,txt)=>{const e=document.createElement(t);if(c)e.className=c;if(txt!=null)e.textContent=txt;return e};
+const LS={get(k,d){try{const v=localStorage.getItem('pb_'+k);return v?JSON.parse(v):d}catch(e){return d}},set(k,v){try{localStorage.setItem('pb_'+k,JSON.stringify(v))}catch(e){}}};
+const NN=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const nname=m=>NN[m%12]+(Math.floor(m/12)-1);
+const hz=m=>440*Math.pow(2,(m-69)/12);
+const DPR=Math.min(window.devicePixelRatio||1,2.5);
+
+/* ---------- audio core ---------- */
+let AC=null,master,revSend,ukeBus,keyBus,noiseB=null;
+function silentWav(){const n=800,b=new ArrayBuffer(44+n),v=new DataView(b);const w=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
+  w(0,'RIFF');v.setUint32(4,36+n,true);w(8,'WAVE');w(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,8000,true);v.setUint32(28,8000,true);v.setUint16(32,1,true);v.setUint16(34,8,true);w(36,'data');v.setUint32(40,n,true);for(let i=0;i<n;i++)v.setUint8(44+i,128);
+  let s='';const u=new Uint8Array(b);for(let i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return 'data:audio/wav;base64,'+btoa(s)}
+function initAudio(){
+  if(AC){if(AC.state!=='running')AC.resume();return}
+  try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}
+  try{const a=new Audio(silentWav());a.loop=true;a.play().catch(()=>{})}catch(e){}
+  AC=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive'});
+  const comp=AC.createDynamicsCompressor();comp.threshold.value=-12;comp.ratio.value=4;comp.attack.value=.003;
+  master=AC.createGain();master.gain.value=.85;master.connect(comp);comp.connect(AC.destination);
+  const conv=AC.createConvolver(),len=Math.floor(AC.sampleRate*1.1),ir=AC.createBuffer(2,len,AC.sampleRate);
+  for(let c=0;c<2;c++){const d=ir.getChannelData(c);for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,4)}
+  conv.buffer=ir;revSend=AC.createGain();revSend.gain.value=.1;revSend.connect(conv);conv.connect(master);
+  const body=AC.createConvolver();body.buffer=bodyIR();
+  const hs=AC.createBiquadFilter();hs.type='highshelf';hs.frequency.value=5000;hs.gain.value=-5;
+  const dry=AC.createGain();dry.gain.value=.3;
+  ukeBus=AC.createGain();ukeBus.connect(body);body.connect(hs);ukeBus.connect(dry);dry.connect(hs);hs.connect(master);hs.connect(revSend);
+  keyBus=AC.createGain();keyBus.connect(master);keyBus.connect(revSend);
+  AC.resume();
+}
+function release(param,t,tau){if(param.cancelAndHoldAtTime)param.cancelAndHoldAtTime(t);else{const v=param.value;param.cancelScheduledValues(t);param.setValueAtTime(v,t)}param.setTargetAtTime(0,t,tau)}
+
+let lastHead=0;
+/* ---------- ukulele ---------- */
+const U={frets:8,lefty:LS.get('flip',true),lowG:false,names:true,lift:true};
+const CH={C:[0,0,0,3],Am:[2,0,0,0],F:[2,0,1,0],G:[0,2,3,2],G7:[0,2,1,2],Dm:[2,2,1,0],Em:[0,4,3,2],D:[2,2,2,0],A:[2,1,0,0],E7:[1,2,0,2],A7:[0,1,0,0],C7:[0,0,0,1],Bb:[3,2,1,1],E:[1,4,0,2],Bm:[4,2,2,2],Gm:[0,2,3,1],Cm:[0,3,3,3],Fm:[1,0,1,3],D7:[2,2,2,3],'F#m':[2,1,2,0],B:[4,3,2,2]};
+const chord=null;
+const fretT=new Map(),strumT=new Map();
+const ringing=[null,null,null,null],vib=[0,0,0,0];let prevEff=[0,0,0,0];
+const openMidi=s=>[U.lowG?55:67,60,64,69][s];
+const effFret=s=>{let f=chord?chord[s]:0;for(const t of fretT.values())if(t.ss.has(s)&&t.f>f)f=t.f;return f};
+const ukeCache={};
+function bodyIR(){const sr=AC.sampleRate,len=Math.floor(sr*.2),b=AC.createBuffer(1,len,sr),d=b.getChannelData(0);d[0]=1;
+  const modes=[[275,.9,.07],[430,.75,.045],[565,.45,.035],[830,.35,.025],[1150,.3,.02],[1650,.22,.014],[2350,.15,.01],[3300,.09,.007],[4700,.05,.005]];
+  for(const[f,a,t]of modes){const ph=Math.random()*6.28;for(let i=0;i<len;i++)d[i]+=a*.06*Math.sin(2*Math.PI*f*i/sr+ph)*Math.exp(-i/sr/t)}return b}
+function ksString(f,sr,len,w,T60,exc){const P=sr/f,N=Math.floor(P-1.1),fr=P-1-N,C=(1-fr)/(1+fr),g=Math.pow(10,-3/(f*T60)),a=(1-w)/2;
+  const out=new Float32Array(len);let v1=0,v2=0,l1=0,a1=0;
+  for(let n=0;n<len;n++){const v=n>=N?out[n-N]:0;const lp=a*v+w*v1+a*v2;v2=v1;v1=v;const ap=C*lp+l1-C*a1;l1=lp;a1=ap;out[n]=(n<exc.length?exc[n]:0)+g*ap}return out}
+function thumbExc(P){const L=Math.round(P),e=new Float32Array(L);let s1=0,s2=0,m=0;
+  for(let i=0;i<L;i++){s1+=((Math.random()*2-1)-s1)*.4;s2+=(s1-s2)*.4;e[i]=s2*Math.sin(Math.PI*i/L);m+=e[i]}m/=L;
+  const pp=Math.max(1,Math.round(P*.27)),o=new Float32Array(L);let pk=0;for(let i=0;i<L;i++){o[i]=(e[i]-m)-(i>=pp?(e[i-pp]-m):0);pk=Math.max(pk,Math.abs(o[i]))}
+  for(let i=0;i<L;i++)o[i]/=pk;return o}
+function ukeBuffer(m){
+  if(ukeCache[m])return ukeCache[m];
+  const sr=AC.sampleRate,f=hz(m),P=sr/f,len=Math.floor(sr*2.4),T=Math.max(1.3,2.7-(m-60)*.06);
+  const a=ksString(f,sr,len,.66,T,thumbExc(P)),b=ksString(f*1.0009,sr,len,.66,T*.7,thumbExc(P*.9991));
+  const res=new Float32Array(len);let pk=0,n1=0;
+  for(let n=0;n<len;n++){let x=a[n]+.45*b[n];if(n<sr*.004){n1+=((Math.random()*2-1)-n1)*.5;x+=n1*.25*(1-n/(sr*.004))}res[n]=x;pk=Math.max(pk,Math.abs(x))}
+  const fade=Math.floor(sr*.3);for(let n=0;n<len;n++){res[n]*=.5/pk;if(n>len-fade)res[n]*=(len-n)/fade}
+  const buf=AC.createBuffer(1,len,sr);buf.getChannelData(0).set(res);return ukeCache[m]=buf;
+}
+function stopString(s,tau){const r=ringing[s];if(!r)return;const t=AC.currentTime;release(r.g.gain,t,tau);try{r.src.stop(t+tau*10)}catch(e){}ringing[s]=null}
+function pluck(s,vel){
+  initAudio();const m=openMidi(s)+effFret(s);if(ringing[s])stopString(s,.012);
+  const src=AC.createBufferSource();src.buffer=ukeBuffer(m);const lpf=AC.createBiquadFilter();lpf.type='lowpass';lpf.frequency.value=1800+vel*vel*7000;lpf.Q.value=.5;const g=AC.createGain();g.gain.value=.4+vel*.6;src.connect(lpf);lpf.connect(g);g.connect(ukeBus);src.start();
+  ringing[s]={src,g};vib[s]=Math.min(1.2,.6+vel);src.onended=()=>{if(ringing[s]&&ringing[s].src===src)ringing[s]=null};
+}
+function updateFrets(){
+  for(let s=0;s<4;s++){const f=effFret(s);if(f!==prevEff[s]&&U.lift&&ringing[s]){stopString(s,.035);vib[s]=0}prevEff[s]=f}
+  const cur=[0,1,2,3].map(effFret).join(',');let nm=null;for(const k in CH)if(CH[k].join(',')===cur){nm=k;break}
+}
+const cv=$('#ukeCv'),cx=cv.getContext('2d');let geo=null;
+function ukeGeo(){
+  const W=cv.clientWidth,H=cv.clientHeight;if(!W||!H)return null;
+  const L=330,F=U.frets,fm=n=>L*(1-Math.pow(2,-n/12)),neckMm=fm(F)+4,head=16;
+  const wAt=x=>35+7*x/165,spanAt=x=>26+14*x/330;
+  const k=Math.min(H*.92/wAt(neckMm),W*.8/(neckMm+head));
+  const kv=Math.min(H*.9/wAt(neckMm),k*1.7);const x0=head*k+2,cy=H/2,fx=n=>x0+k*fm(n),cut=fx(F)+4*k;
+  const xm=x=>Math.min(330,Math.max(0,(x-x0)/k));
+  return{W,H,k,x0,cy,fx,cut,F,head,sy:(s,x)=>cy+(s-1.5)*spanAt(xm(x))*kv/3,nh:x=>wAt(xm(x))*kv/2};
+}
+let ROT=false,VW=0,VH=0;
+function layout(){VW=window.innerWidth;VH=window.innerHeight;ROT=VH>VW;const W=ROT?VH:VW,H=ROT?VW:VH;
+  cv.style.width=W+'px';cv.style.height=H+'px';cv.style.transform=ROT?'translate('+VW+'px,0) rotate(90deg)':'none';
+  cv.width=Math.round(W*DPR);cv.height=Math.round(H*DPR);geo=ukeGeo()}
+window.addEventListener('resize',layout);window.addEventListener('orientationchange',()=>setTimeout(layout,250));layout();
+function lxy(e){let x,y;if(ROT){x=e.clientY;y=VW-e.clientX}else{x=e.clientX;y=e.clientY}if(U.lefty)x=cv.clientWidth-x;return[x,y]}
+function fretAt(x,y){const g=geo;let f=0;if(x>=g.x0){f=g.F;for(let n=1;n<=g.F;n++)if(x<g.fx(n)){f=n;break}}
+  return f}
+/* strings under a finger: nearest string, plus every string inside the contact patch when the phone reports its size */
+function stringsAt(x,y,e){const g=geo,out=new Set(),sz=ROT?(e.width||0):(e.height||0),r=sz>18?sz/2:0;
+  let best=0,bd=1e9;for(let s=0;s<4;s++){const d=Math.abs(y-g.sy(s,x));if(d<bd){bd=d;best=s}if(r&&d<=r)out.add(s)}out.add(best);return out}
+function fretPress(t,x,y,e){const f=fretAt(x,y),add=stringsAt(x,y,e);let ch=f!==t.f;for(const s of add)if(!t.ss.has(s)){t.ss.add(s);ch=true}t.f=f;return ch}
+cv.addEventListener('pointerdown',e=>{e.preventDefault();initAudio();if(!geo)return;const[x,y]=lxy(e);
+  if(x<geo.x0){const now=e.timeStamp;if(now-lastHead<350){U.lefty=!U.lefty;LS.set('flip',U.lefty)}lastHead=now;return}
+  if(x<geo.cut){const t={ss:new Set(),f:-1};fretPress(t,x,y,e);fretT.set(e.pointerId,t);updateFrets()}else strumT.set(e.pointerId,{x,y,t:e.timeStamp})});
+function strumSeg(st,x,y,t){const dt=Math.max(1,t-st.t),sp=Math.hypot(x-st.x,y-st.y)/dt,vel=Math.min(1,.32+sp*.3);
+  const hits=[];for(let s=0;s<4;s++){const a=(st.y-geo.sy(s,st.x))||.001,b=y-geo.sy(s,x);if((a<0)!==(b<0))hits.push(s)}
+  if(y<st.y)hits.reverse();hits.forEach(s=>pluck(s,vel));st.x=x;st.y=y;st.t=t}
+cv.addEventListener('pointermove',e=>{if(!geo)return;const ft=fretT.get(e.pointerId);
+  if(ft){const[x,y]=lxy(e);if(fretPress(ft,x,y,e))updateFrets();return}
+  const st=strumT.get(e.pointerId);if(!st)return;const evs=e.getCoalescedEvents?e.getCoalescedEvents():[];
+  for(const ev of(evs.length?evs:[e])){const[x,y]=lxy(ev);strumSeg(st,x,y,ev.timeStamp)}});
+const endU=e=>{if(fretT.delete(e.pointerId))updateFrets();strumT.delete(e.pointerId)};
+cv.addEventListener('pointerup',endU);cv.addEventListener('pointercancel',endU);
+function txt(x,y,s,mirror){if(!mirror){cx.fillText(s,x,y);return}cx.save();cx.translate(x,y);cx.scale(-1,1);cx.fillText(s,0,0);cx.restore()}
+let frame=0;
+function drawUke(){
+  const g=geo;if(!g)return;const{W,H,k,x0,cy,fx,cut,F}=g;frame++;
+  cx.setTransform(DPR,0,0,DPR,0,0);cx.clearRect(0,0,W,H);if(U.lefty){cx.translate(W,0);cx.scale(-1,1)}
+  const bx=cut+14*k,sh=bx+64*k;
+  const bg=cx.createRadialGradient(sh,cy,10,sh,cy,Math.max(W-bx,H)*1.1);bg.addColorStop(0,'#d78f4b');bg.addColorStop(1,'#7a3c16');
+  cx.fillStyle=bg;cx.beginPath();cx.ellipse(bx+170*k,cy,170*k,Math.max(H*1.3,80*k),0,0,Math.PI*2);cx.fill();
+  cx.strokeStyle='#f0e2c8';cx.lineWidth=1.4*k;cx.stroke();
+  cx.fillStyle='#1a0f0a';cx.beginPath();cx.arc(sh,cy,25*k,0,Math.PI*2);cx.fill();
+  cx.strokeStyle='#e9d6b2';cx.lineWidth=.8*k;[27.5,30].forEach(r=>{cx.beginPath();cx.arc(sh,cy,r*k,0,Math.PI*2);cx.stroke()});
+  const hx=x0-g.head*k,hh=g.nh(0)*1.35;
+  cx.fillStyle='#6e3816';cx.beginPath();cx.moveTo(x0,cy-g.nh(0));cx.lineTo(hx,cy-hh);cx.lineTo(hx,cy+hh);cx.lineTo(x0,cy+g.nh(0));cx.fill();
+  cx.fillStyle='#c9cdd2';[-1,1].forEach(d=>{cx.beginPath();cx.arc(x0-8*k,cy+d*(hh-1*k),3.4*k,0,Math.PI*2);cx.fill()});
+  const zig=()=>{const t=cy-g.nh(cut),b=cy+g.nh(cut),n=6;for(let i=0;i<=n;i++)cx.lineTo(cut+(i%2?3*k:0),t+(b-t)*i/n)};
+  cx.fillStyle='#8a4a20';cx.beginPath();cx.moveTo(x0,cy-g.nh(x0)-1.5*k);cx.lineTo(cut,cy-g.nh(cut)-1.5*k);zig();cx.lineTo(cut,cy+g.nh(cut)+1.5*k);cx.lineTo(x0,cy+g.nh(x0)+1.5*k);cx.fill();
+  const fb=cx.createLinearGradient(0,cy-g.nh(cut),0,cy+g.nh(cut));fb.addColorStop(0,'#3a241a');fb.addColorStop(.5,'#2b1a12');fb.addColorStop(1,'#3a241a');
+  cx.fillStyle=fb;cx.beginPath();cx.moveTo(x0,cy-g.nh(x0));cx.lineTo(cut,cy-g.nh(cut));zig();cx.lineTo(x0,cy+g.nh(x0));cx.fill();
+  cx.fillStyle='#e8e0cf';[5,7,10].forEach(n=>{if(n<=F){cx.beginPath();cx.arc((fx(n-1)+fx(n))/2,cy,2.6*k,0,Math.PI*2);cx.fill()}});
+  for(let n=1;n<=F;n++){const x=fx(n);cx.strokeStyle='#b9bec4';cx.lineWidth=Math.max(2,1.2*k);cx.beginPath();cx.moveTo(x,cy-g.nh(x));cx.lineTo(x,cy+g.nh(x));cx.stroke();
+    cx.strokeStyle='rgba(255,255,255,.55)';cx.lineWidth=1;cx.beginPath();cx.moveTo(x-.3*k,cy-g.nh(x));cx.lineTo(x-.3*k,cy+g.nh(x));cx.stroke()}
+  cx.fillStyle='#efe6d2';cx.fillRect(x0-3*k,cy-g.nh(x0),3*k,g.nh(x0)*2);
+  if(H-(cy+g.nh(x0))>12){cx.fillStyle='#7d6f66';cx.font='11px system-ui,sans-serif';cx.textAlign='center';for(let n=1;n<=F;n++)txt((fx(n-1)+fx(n))/2,H-3,String(n),U.lefty)}
+  const sw=[.7,.9,.8,.65];if(U.lowG)sw[0]=.95;
+  for(let s=0;s<4;s++){const f=effFret(s),xs=f>0?fx(f):x0,xe=W+4;cx.strokeStyle=vib[s]>.05?'#fff7ea':'#e9dfcd';cx.lineWidth=Math.max(1.2,sw[s]*k);cx.beginPath();
+    cx.moveTo(x0,g.sy(s,x0));if(f>0)cx.lineTo(xs,g.sy(s,xs));const A=vib[s]*Math.min(3.5,k*.9),ph=Math.sin(frame*2.3+s*1.7);
+    for(let i=1;i<=24;i++){const x=xs+(xe-xs)*i/24;cx.lineTo(x,g.sy(s,x)+A*ph*Math.sin(Math.PI*i/24))}cx.stroke();vib[s]*=.955}
+  cx.font='600 12px system-ui,sans-serif';cx.textAlign='center';cx.textBaseline='middle';
+  for(let s=0;s<4;s++){cx.fillStyle='#f4ede6';txt(x0-10*k,g.sy(s,x0),NN[openMidi(s)%12],U.lefty);
+    const f=effFret(s);if(!f)continue;const x=fx(f)-(fx(f)-fx(f-1))*.4,y=g.sy(s,x),sp=Math.abs(g.sy(1,x)-g.sy(0,x)),r=Math.min(sp*.46,16);
+    let finger=false;for(const t of fretT.values())if(t.ss.has(s)&&t.f===f)finger=true;
+    cx.fillStyle=finger?'#ff7a45':'#4fe0b5';cx.beginPath();cx.arc(x,y,r,0,Math.PI*2);cx.fill();
+    if(U.names&&r>9){cx.fillStyle='#160b06';cx.font='600 '+Math.round(r*.8)+'px system-ui,sans-serif';txt(x,y+1,NN[(openMidi(s)+f)%12],U.lefty)}}
+  
+  for(const t of strumT.values()){cx.fillStyle='rgba(255,122,69,.35)';cx.beginPath();cx.arc(t.x,t.y,18,0,Math.PI*2);cx.fill()}
+  cx.textBaseline='alphabetic';
+}
+
+document.addEventListener('touchmove',e=>e.preventDefault(),{passive:false});
+document.addEventListener('gesturestart',e=>e.preventDefault());
+(function loop(){drawUke();requestAnimationFrame(loop)})();
+}
+</script></body></html>
